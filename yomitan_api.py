@@ -4,9 +4,11 @@ import datetime
 import http.server
 import json
 import os
+import queue
 import signal
 import struct
 import sys
+import threading
 import time
 import traceback
 import urllib
@@ -19,9 +21,15 @@ ENDIANNESS_MARKER = "@"
 
 YOMITAN_API_NATIVE_MESSAGING_VERSION = 1
 BLACKLISTED_PATHS = ["favicon.ico"]
+REPLY_TIMEOUT_SECONDS = 30
 
 script_path = os.path.realpath(os.path.dirname(__file__))
 crowbarfile_path = script_path + "/.crowbar"
+# Lookup events from Yomitan are appended here, one JSON object per line.
+events_path = os.environ.get("YOMITAN_API_EVENTS_PATH", script_path + "/events.jsonl")
+
+# Replies from Yomitan to forwarded HTTP requests. Events never go in here.
+replies: queue.Queue = queue.Queue()
 
 def error_log(message: str, error: str = "") -> None:
     try:
@@ -64,6 +72,34 @@ def send_message(message_content: dict) -> None:
     sys.stdout.buffer.write(encoded_content)
     sys.stdout.buffer.flush()
 
+def write_event(event: dict) -> None:
+    try:
+        with open(events_path, "a", encoding = "utf8") as events_file:
+            events_file.write(json.dumps(event, ensure_ascii = False) + "\n")
+    except Exception:
+        error_log("Failed to write event", traceback.format_exc())
+
+def stdin_reader() -> None:
+    """Single reader of stdin: routes unsolicited events to the event log and replies to do_POST."""
+    try:
+        while True:
+            message = get_message()
+            if message is None:
+                # Browser closed the native messaging port
+                replies.put(None)
+                try:
+                    delete_crowbarfile()
+                except Exception:
+                    pass
+                os._exit(0)
+            if isinstance(message, dict) and "event" in message:
+                write_event(message["event"])
+            else:
+                replies.put(message)
+    except Exception:
+        error_log("stdin reader crashed", traceback.format_exc())
+        os._exit(1)
+
 def send_response(request_handler: http.server.BaseHTTPRequestHandler, status_code: int, content_type: str, data: str) -> None:
     request_handler.send_response(status_code)
     request_handler.send_header("Content-type", content_type)
@@ -96,7 +132,14 @@ class RequestHandler(http.server.BaseHTTPRequestHandler):
             return
 
         send_message({"action": path, "params": params, "body": body})
-        yomitan_response = get_message()
+        try:
+            yomitan_response = replies.get(timeout = REPLY_TIMEOUT_SECONDS)
+        except queue.Empty:
+            send_response(self, 504, "application/json", json.dumps({"error": "Timed out waiting for Yomitan"}))
+            return
+        if yomitan_response is None:
+            send_response(self, 503, "application/json", json.dumps({"error": "Yomitan disconnected"}))
+            return
 
         send_response(self, yomitan_response["responseStatusCode"], "application/json", json.dumps(yomitan_response["data"], ensure_ascii = False))
 
@@ -112,6 +155,10 @@ class RequestHandler(http.server.BaseHTTPRequestHandler):
 
 try:
     ensure_single_instance()
+    threading.Thread(target = stdin_reader, daemon = True).start()
+    # Tell the extension this host understands {"event": ...} messages.
+    # Older hosts never send this, so the extension won't push events to them.
+    send_message({"hello": {"version": YOMITAN_API_NATIVE_MESSAGING_VERSION, "events": True}})
     httpd = http.server.HTTPServer((ADDR, PORT), RequestHandler)
     httpd.serve_forever()
     delete_crowbarfile()
