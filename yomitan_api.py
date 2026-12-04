@@ -92,10 +92,14 @@ def stdin_reader() -> None:
                 except Exception:
                     pass
                 os._exit(0)
-            if isinstance(message, dict) and "event" in message:
+            if not isinstance(message, dict):
+                continue
+            if "event" in message:
                 write_event(message["event"])
-            else:
+            elif "action" in message:
                 replies.put(message)
+            # Anything else is dropped. An unpatched Yomitan answers the hello message
+            # with an action-less 400 reply; queueing it would desync later requests.
     except Exception:
         error_log("stdin reader crashed", traceback.format_exc())
         os._exit(1)
